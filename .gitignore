@@ -4,9 +4,6 @@ venv/
 env/
 .env/
 
-# Visualization output
-output/
-
 # Python
 __pycache__/
 *.py[cod]

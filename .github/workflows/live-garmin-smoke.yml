@@ -1,0 +1,44 @@
+name: Live Garmin MCP Smoke Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-garmin-smoke
+  cancel-in-progress: false
+
+jobs:
+  live-smoke:
+    name: Verify Live Garmin MCP via GARTH_TOKEN (Redacted Logs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Check GARTH_TOKEN secret
+        env:
+          HAS_TOKEN: ${{ secrets.GARTH_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::Missing repository secret GARTH_TOKEN. Run 'uv run python scripts/export_garth_token.py --login' locally and add the output as the GARTH_TOKEN Actions secret."
+            exit 1
+          fi
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Run live Garmin MCP smoke test over stdio
+        env:
+          GARTH_TOKEN: ${{ secrets.GARTH_TOKEN }}
+          GARMIN_REDACT_PII: "true"
+        run: uv run python scripts/smoke_mcp.py --live

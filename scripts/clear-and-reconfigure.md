@@ -1,57 +1,41 @@
-# Clear caches and force Claude to use your repo
+# Refresh the Garmin MCP configuration
 
-## 1. Clear uv cache 
+Use the full path returned by `which uv`. For Claude Desktop on macOS, edit
+`~/Library/Application Support/Claude/claude_desktop_config.json`; for other MCP
+clients, edit the corresponding MCP configuration.
 
-```bash
-uv cache clean
-```
-
-Or manually remove the cache directory (macOS):
-
-```bash
-rm -rf ~/.cache/uv
-# or if uv uses XDG:
-rm -rf ~/Library/Caches/uv
-```
-
-## 2. Use a NEW MCP server name (avoids Claude reusing cached "garmin")
-
-Edit `~/Library/Application Support/Claude/claude_desktop_config.json` and **remove** the `"garmin"` entry. Add a **new** key so Claude doesn’t reuse old config:
+Keep one `garmin` server entry and pin the repository URL to an explicit commit SHA:
 
 ```json
 {
   "mcpServers": {
-    "garmin-connect": {
-      "command": "/Users/lokranjan.p/.local/bin/uvx",
-      "args": ["--python", "3.12", "--from", "git+https://github.com/lokranjanp/garminmcp", "garmin-mcp"],
+    "garmin": {
+      "command": "/Users/YOUR_USER/.local/bin/uv",
+      "args": ["tool", "run", "--from", "git+https://github.com/lokranjanp/garminmcp@<COMMIT_SHA>", "garmin-mcp"],
       "env": {
-        "GARMIN_EMAIL": "your-email",
-        "GARMIN_PASSWORD": "your-password"
+        "GARTH_TOKEN": "<base64-token-from-export_garth_token.py>"
       }
     }
-  },
-  "preferences": { ... }
+  }
 }
 ```
 
-Save the file.
+Alternatively, use `GARTH_SESSION_PATH` with an absolute path to a saved Garmin
+session instead of `GARTH_TOKEN`. See the [README](../README.md).
 
-## 3. Fully quit Claude and clear its in-memory/cached config
+After updating the configuration, fully quit and reopen the MCP client so it starts a
+new server process and discovers the current 11 read-only tools.
 
-- Quit Claude Desktop (Cmd+Q or Claude → Quit).
-- Optional: force-quit so no process keeps old config:
-  - Activity Monitor → search “Claude” → Quit (or Force Quit) all Claude processes.
+For a local checkout, install with `uv sync --locked` and use this command and
+argument list in the server entry:
 
-## 4. Reopen Claude Desktop
+```json
+{
+  "command": "/FULL/PATH/TO/uv",
+  "args": ["run", "--locked", "--directory", "/FULL/PATH/TO/garmin_mcp", "garmin-mcp"]
+}
+```
 
-Open Claude again. It will read the config from disk and spawn `garmin-connect` with your repo.
-
-## 5. Check the latest log lines
-
-Logs: `~/Library/Logs/Claude/` (look for MCP-related log files).
-
-Confirm the **newest** log entries (after the restart) show:
-
-`git+https://github.com/lokranjanp/garminmcp`
-
-Old log lines from before the config change will still show the old URL.
+If startup fails, check the client's latest MCP logs. Claude Desktop logs on
+macOS are under `~/Library/Logs/Claude/`. Confirm the command, repository URL or
+checkout path, and authentication settings match your configuration.

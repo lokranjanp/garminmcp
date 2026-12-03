@@ -1,0 +1,210 @@
+"""Offline functional and stdio smoke tests for the hardened Garmin MCP server."""
+
+import asyncio
+import json
+import logging
+import shutil
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import anyio
+import garth
+import pytest
+from fastmcp import Client
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from garmin_mcp import server
+
+EXPECTED_TOOLS = {
+    "garmin_current_datetime",
+    "garmin_user_profile",
+    "garmin_user_settings",
+    "garmin_metric",
+    "garmin_data",
+    "garmin_activities",
+    "garmin_activity_details",
+    "garmin_activity_types",
+    "garmin_daily_summary",
+    "garmin_resting_heart_rate",
+    "garmin_summary_report",
+}
+
+REMOVED_DANGEROUS_TOOLS = {
+    "garmin_connect_api",
+    "garmin_login",
+    "garmin_resume_session",
+}
+
+
+@pytest.mark.parametrize("entrypoint", ["console", "module"])
+@pytest.mark.parametrize("legacy_env", [False, True])
+def test_stdio_discovery_and_date_helper(entrypoint, legacy_env, tmp_path, caplog):
+    # Make optional libraries unavailable even when installed on the developer's machine.
+    blockers = tmp_path / "blocked_modules"
+    blockers.mkdir()
+    for module in ("numpy", "matplotlib", "lida"):
+        (blockers / f"{module}.py").write_text(
+            f'raise ImportError("{module} is not a Garmin MCP dependency")\n'
+        )
+
+    env = {
+        "PYTHONPATH": str(blockers),
+        "GARMIN_EMAIL": "",
+        "GARMIN_PASSWORD": "",
+        "GARTH_TOKEN": "",
+        "GARTH_SESSION_PATH": str(tmp_path / "missing_session"),
+    }
+    if legacy_env:
+        env.update({
+            "SMTP_HOST": "smtp.example.invalid",
+            "SMTP_USER": "unused",
+            "SMTP_PASSWORD": "unused",
+            "SMTP_TO": "unused@example.invalid",
+            "LLM_API_KEY": "unused",
+            "LLM_API_BASE": "http://127.0.0.1:1/v1",
+            "OUTPUT_DIR": str(tmp_path / "unused_output"),
+        })
+
+    if entrypoint == "console":
+        command = shutil.which("garmin-mcp", path=str(Path(sys.executable).parent))
+        assert command is not None, "Install the project before running the tests"
+        args = []
+    else:
+        command, args = sys.executable, ["-m", "garmin_mcp"]
+
+    parameters = StdioServerParameters(command=command, args=args, env=env, cwd=tmp_path)
+
+    async def smoke_test():
+        with anyio.fail_after(30):
+            async with stdio_client(parameters, errlog=sys.stderr) as streams:
+                async with ClientSession(
+                    *streams, read_timeout_seconds=timedelta(seconds=10)
+                ) as session:
+                    initialized = await session.initialize()
+                    assert initialized.serverInfo.name == "Garmin Connect"
+                    tools = await session.list_tools()
+                    tool_names = {tool.name for tool in tools.tools}
+                    assert tool_names == EXPECTED_TOOLS
+                    assert len(tools.tools) == 11
+                    assert tool_names.isdisjoint(REMOVED_DANGEROUS_TOOLS)
+                    result = await session.call_tool("garmin_current_datetime", {})
+                    assert not result.isError
+                    payload = json.loads(result.content[0].text)
+                    local = datetime.fromisoformat(payload["datetime_iso_local"])
+                    utc = datetime.fromisoformat(payload["datetime_iso_utc"])
+                    assert payload["date_iso"] == local.date().isoformat()
+                    assert utc.utcoffset() == timedelta(0)
+
+    with caplog.at_level(logging.ERROR, logger="mcp.client.stdio"):
+        asyncio.run(smoke_test())
+
+    # The stdio client logs invalid stdout frames, including stray startup messages.
+    assert not [record for record in caplog.records if record.name == "mcp.client.stdio"]
+    assert not (tmp_path / "missing_session").exists()
+    assert not (tmp_path / "unused_output").exists()
+
+
+def make_test_server(mock_client, *, display_name: str = "athlete", cache_ttl: int = 120):
+    manager = server.GarminSessionManager(remote=True, cache_ttl_seconds=cache_ttl)
+    mock_client.oauth1_token = getattr(mock_client, "oauth1_token", object())
+    manager._client = mock_client
+    manager._display_name = display_name
+    return server.create_server(remote=True, session_manager=manager), manager
+
+
+def call_tool(mcp_instance, name, arguments):
+    async def call():
+        async with Client(mcp_instance) as client:
+            result = await client.call_tool(name, arguments)
+            return json.loads(result.content[0].text)
+
+    return asyncio.run(call())
+
+
+def test_activities_preserve_response_pagination_and_redact_gps():
+    activities = [
+        {
+            "activityId": 42,
+            "activityName": "Morning run",
+            "startLatitude": 37.7749,
+            "startLongitude": -122.4194,
+            "locationName": "Home Street",
+            "deviceId": "DEV-99999",
+        }
+    ]
+    client = Mock()
+    client.connectapi.return_value = {"activities": activities}
+    mcp_srv, _ = make_test_server(client)
+
+    result = call_tool(mcp_srv, "garmin_activities", {"start": 5, "limit": 2})
+
+    assert result == [{"activityId": 42, "activityName": "Morning run"}]
+    client.connectapi.assert_called_once_with(
+        "/activitylist-service/activities/search/activities",
+        params={"start": "5", "limit": "2"},
+    )
+
+
+def test_summary_report_aggregates_and_caches_mocked_garmin_data(monkeypatch):
+    day = date(2026, 2, 1)
+    samples = {
+        "DailySteps": [SimpleNamespace(total_steps=6000, total_distance=4500)],
+        "DailyStress": [SimpleNamespace(calendar_date=day, overall_stress_level=30)],
+        "DailySleep": [SimpleNamespace(value=80)],
+        "DailyHRV": [SimpleNamespace(last_night_avg=55)],
+        "DailyHydration": [SimpleNamespace(value_in_ml=2000)],
+        "DailyIntensityMinutes": [SimpleNamespace(moderate_value=20, vigorous_value=10)],
+        "WeightData": [SimpleNamespace(calendar_date=day, weight=70000)],
+    }
+    for name, values in samples.items():
+        monkeypatch.setattr(getattr(garth, name), "list", Mock(return_value=values))
+
+    activities = [
+        {
+            "activityId": 42,
+            "activityName": "Strength",
+            "startTimeLocal": "2026-02-01 09:00:00",
+            "activityType": {"typeKey": "strength_training"},
+            "duration": 1800,
+            "calories": 200,
+        },
+        {"startTimeLocal": "2026-01-31 09:00:00"},
+    ]
+    wellness = {"restingHeartRate": 50, "averageStressLevel": 30}
+    client = Mock()
+    client.connectapi.side_effect = [wellness, activities]
+    mcp_srv, _ = make_test_server(client, display_name="athlete")
+
+    result = call_tool(
+        mcp_srv, "garmin_summary_report", {"period": "daily", "end_date": "2026-02-01"}
+    )
+
+    assert result["period"] == {"start": "2026-02-01", "end": "2026-02-01", "days": 1}
+    assert result["report_type"] == "daily"
+    assert result["heart_rate"]["resting_hr_avg"] == 50
+    assert result["hrv"]["avg_nightly_hrv"] == 55
+    assert result["steps"] == {
+        "total_steps": 6000,
+        "avg_daily_steps": 6000,
+        "total_distance_km": 4.5,
+    }
+    assert result["sleep"]["avg_sleep_score"] == 80
+    assert result["weight"]["latest_weight_g"] == 70000
+    assert result["activities"]["total_count"] == 1
+    assert result["strength_training"]["total_duration_min"] == 30
+    client.connectapi.assert_any_call(
+        "/usersummary-service/usersummary/daily/athlete",
+        params={"calendarDate": "2026-02-01"},
+    )
+
+    # Second call for the same date range should hit the TTL cache without extra Garmin calls
+    call_count_before = client.connectapi.call_count
+    cached_result = call_tool(
+        mcp_srv, "garmin_summary_report", {"period": "daily", "end_date": "2026-02-01"}
+    )
+    assert cached_result == result
+    assert client.connectapi.call_count == call_count_before

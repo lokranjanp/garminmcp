@@ -30,7 +30,7 @@ import json
 import os
 import sys
 import traceback
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -134,7 +134,7 @@ def _tests(garth_mod, client):
         DailyHydration, DailyIntensityMinutes, WeeklyIntensityMinutes,
         DailyHRV,
         SleepData, HRVData, WeightData,
-        BodyBatteryData, DailyBodyBatteryStress,
+        DailyBodyBatteryStress,
     )
 
     # Resolve display name up front so connectapi tests use it

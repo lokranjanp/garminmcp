@@ -1,0 +1,15 @@
+.git/
+.venv/
+.idea/
+.pytest_cache/
+.ruff_cache/
+.garth/
+*.garth/
+.env
+.env.*
+tests/
+scripts/
+skills/
+__pycache__/
+*.py[cod]
+*.egg-info/
