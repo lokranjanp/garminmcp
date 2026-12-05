@@ -13,29 +13,11 @@ Keep one `garmin` server entry and pin the repository URL to an explicit commit 
       "command": "/Users/YOUR_USER/.local/bin/uv",
       "args": ["tool", "run", "--from", "git+https://github.com/lokranjanp/garminmcp@<COMMIT_SHA>", "garmin-mcp"],
       "env": {
-        "GARTH_TOKEN": "<base64-token-from-export_garth_token.py>"
+        "GARMIN_PERSONAL_API_KEY_FILE": "/Users/YOUR_USER/.config/garmin/connect-personal-api-key"
       }
     }
   }
 }
 ```
 
-Alternatively, use `GARTH_SESSION_PATH` with an absolute path to a saved Garmin
-session instead of `GARTH_TOKEN`. See the [README](../README.md).
-
-After updating the configuration, fully quit and reopen the MCP client so it starts a
-new server process and discovers the current 11 read-only tools.
-
-For a local checkout, install with `uv sync --locked` and use this command and
-argument list in the server entry:
-
-```json
-{
-  "command": "/FULL/PATH/TO/uv",
-  "args": ["run", "--locked", "--directory", "/FULL/PATH/TO/garmin_mcp", "garmin-mcp"]
-}
-```
-
-If startup fails, check the client's latest MCP logs. Claude Desktop logs on
-macOS are under `~/Library/Logs/Claude/`. Confirm the command, repository URL or
-checkout path, and authentication settings match your configuration.
+See the [README](../README.md) for Personal API key setup.

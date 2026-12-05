@@ -26,13 +26,11 @@ OIDC_AUDIENCE = "https://garmin-mcp.example.workers.dev"
 ALLOWED_REPO = "lokranjanp/garminmcp"
 
 
-def _make_mocked_manager(display_name: str = "athlete") -> tuple[server.GarminSessionManager, Mock]:
+def _make_mocked_manager() -> tuple[server.GarminSessionManager, Mock]:
     client = Mock()
-    client.oauth1_token = object()
     client.connectapi.return_value = []
     manager = server.GarminSessionManager(remote=True, cache_ttl_seconds=0)
     manager._client = client
-    manager._display_name = display_name
     return manager, client
 
 
@@ -104,15 +102,15 @@ def test_path_traversal_blocked_in_date_parameters():
     assert client.connectapi.call_count == 0
 
 
-def test_display_name_is_url_encoded_in_paths():
-    manager, client = _make_mocked_manager(display_name="user/../evil?x=1")
+def test_daily_summary_uses_the_authenticated_accounts_endpoint():
+    manager, client = _make_mocked_manager()
     client.connectapi.return_value = {"restingHeartRate": 52}
     mcp_srv = server.create_server(remote=True, session_manager=manager)
 
     res = _call_inproc(mcp_srv, "garmin_daily_summary", {"day": "2026-02-01"})
     assert res == {"restingHeartRate": 52}
     client.connectapi.assert_called_once_with(
-        "/usersummary-service/usersummary/daily/user%2F..%2Fevil%3Fx%3D1",
+        "/usersummary-service/usersummary/daily",
         params={"calendarDate": "2026-02-01"},
     )
 
@@ -176,13 +174,11 @@ def test_pii_redaction_and_depth_guard():
     assert "<max-depth-exceeded>" in json.dumps(result)
 
 
-def test_remote_session_manager_blocks_password_login_by_default(monkeypatch, tmp_path):
+def test_remote_session_manager_requires_a_personal_api_key(monkeypatch):
     monkeypatch.setenv("GARMIN_EMAIL", "user@example.com")
     monkeypatch.setenv("GARMIN_PASSWORD", "supersecret")
-    monkeypatch.delenv("GARTH_TOKEN", raising=False)
-    monkeypatch.delenv("GARTH_HOME", raising=False)
-    monkeypatch.setenv("GARTH_SESSION_PATH", str(tmp_path / "missing"))
-    monkeypatch.delenv("GARMIN_ALLOW_PASSWORD_LOGIN", raising=False)
+    monkeypatch.delenv("GARMIN_PERSONAL_API_KEY", raising=False)
+    monkeypatch.delenv("GARMIN_PERSONAL_API_KEY_FILE", raising=False)
 
     manager = server.GarminSessionManager(remote=True)
     with pytest.raises(server.GarminAuthError):
@@ -440,8 +436,8 @@ def _free_port() -> int:
 
 def test_live_streamable_http_smoke_oidc_and_bearer():
     keypair = RSAKeyPair.generate()
-    manager, mock_garth = _make_mocked_manager(display_name="athlete")
-    mock_garth.connectapi.return_value = [
+    manager, mock_client = _make_mocked_manager()
+    mock_client.connectapi.return_value = [
         {
             "activityId": 777,
             "activityName": "Tempo Run",
@@ -671,39 +667,10 @@ def test_chunked_body_limit_and_cloudflare_ip_rate_limiting():
     _run_asgi(app, checks)
 
 
-def test_garth_token_in_memory_and_concurrent_tool_calls(monkeypatch, tmp_path):
-    import base64
-    from dataclasses import asdict
-
-    from garth.auth_tokens import OAuth1Token, OAuth2Token
-
-    oauth1 = OAuth1Token(oauth_token="tok1", oauth_token_secret="sec1", domain="garmin.com")
-    oauth2 = OAuth2Token(
-        scope="CONNECT_READ",
-        jti="jti-1",
-        token_type="Bearer",
-        access_token="access-1",
-        refresh_token="refresh-1",
-        expires_in=3600,
-        expires_at=int(time.time()) + 3600,
-        refresh_token_expires_in=86400,
-        refresh_token_expires_at=int(time.time()) + 86400,
-    )
-    bundle = base64.b64encode(json.dumps([asdict(oauth1), asdict(oauth2)]).encode()).decode()
-
-    monkeypatch.setenv("GARTH_TOKEN", bundle)
-    monkeypatch.delenv("GARTH_HOME", raising=False)
-    monkeypatch.setenv("GARTH_SESSION_PATH", str(tmp_path / "should_not_exist"))
-
+def test_concurrent_tool_calls_use_the_same_client():
     manager = server.GarminSessionManager(remote=True)
-    client = manager.ensure_client()
-    assert client.oauth1_token.oauth_token == "tok1"
-    assert client.oauth2_token.access_token == "access-1"
-    assert not (tmp_path / "should_not_exist").exists()
 
-    # Verify concurrent async tool calls serialize safely without race errors
     mock_client = Mock()
-    mock_client.oauth1_token = oauth1
     mock_client.connectapi.return_value = [{"activityId": 1, "activityName": "Run"}]
     manager._client = mock_client
     mcp_srv = server.create_server(remote=True, session_manager=manager)

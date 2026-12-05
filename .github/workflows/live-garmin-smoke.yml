@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   live-smoke:
-    name: Verify Live Garmin MCP via GARTH_TOKEN (Redacted Logs)
+    name: Verify Live Garmin MCP via GARMIN_PERSONAL_API_KEY (Redacted Logs)
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -25,12 +25,12 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Check GARTH_TOKEN secret
+      - name: Check GARMIN_PERSONAL_API_KEY secret
         env:
-          HAS_TOKEN: ${{ secrets.GARTH_TOKEN != '' }}
+          HAS_TOKEN: ${{ secrets.GARMIN_PERSONAL_API_KEY != '' }}
         run: |
           if [ "$HAS_TOKEN" != "true" ]; then
-            echo "::error::Missing repository secret GARTH_TOKEN. Run 'uv run python scripts/export_garth_token.py --login' locally and add the output as the GARTH_TOKEN Actions secret."
+            echo "::error::Missing repository secret GARMIN_PERSONAL_API_KEY. Create a Personal API key in Garmin Connect and store it in Actions secrets."
             exit 1
           fi
 
@@ -39,6 +39,6 @@ jobs:
 
       - name: Run live Garmin MCP smoke test over stdio
         env:
-          GARTH_TOKEN: ${{ secrets.GARTH_TOKEN }}
+          GARMIN_PERSONAL_API_KEY: ${{ secrets.GARMIN_PERSONAL_API_KEY }}
           GARMIN_REDACT_PII: "true"
         run: uv run python scripts/smoke_mcp.py --live

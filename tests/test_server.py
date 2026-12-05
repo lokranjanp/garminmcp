@@ -5,19 +5,78 @@ import json
 import logging
 import shutil
 import sys
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import anyio
-import garth
+import httpx
 import pytest
 from fastmcp import Client
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from garmin_mcp import server
+from garmin_mcp.personal_api import BASE_URL, PROFILE_PATH, TOKEN_PATH, PersonalApiClient
+
+
+def test_personal_api_key_exchange_and_401_recovery():
+    requests = []
+    responses = iter(
+        [
+            (200, "first.bearer.token"),
+            (401, ""),
+            (200, "next.bearer.token"),
+            (200, '{"timeZone":"Asia/Kolkata"}'),
+            (200, '{"timeZone":"Asia/Kolkata"}'),
+        ]
+    )
+
+    def respond(request):
+        requests.append((request.method, str(request.url), request.headers["Authorization"]))
+        status, body = next(responses)
+        return httpx.Response(status, text=body)
+
+    client = PersonalApiClient("test-key", timeout=5, transport=httpx.MockTransport(respond))
+    try:
+        assert client.connectapi(PROFILE_PATH) == {"timeZone": "Asia/Kolkata"}
+        assert client.connectapi(PROFILE_PATH) == {"timeZone": "Asia/Kolkata"}
+    finally:
+        client.close()
+
+    assert requests == [
+        ("POST", BASE_URL + TOKEN_PATH, "ApiKey test-key"),
+        ("GET", BASE_URL + PROFILE_PATH, "Bearer first.bearer.token"),
+        ("POST", BASE_URL + TOKEN_PATH, "ApiKey test-key"),
+        ("GET", BASE_URL + PROFILE_PATH, "Bearer next.bearer.token"),
+        ("GET", BASE_URL + PROFILE_PATH, "Bearer next.bearer.token"),
+    ]
+
+
+def test_sleep_range_uses_personal_api_dates_and_preserves_the_report_shape():
+    upstream = Mock()
+    upstream.connectapi.return_value = [
+        {"id": 17, "calendarDate": "2026-02-01", "sleepStartTimestampGMT": 1769893200000},
+        {"id": 0, "calendarDate": "2026-02-02"},
+    ]
+    mcp_srv, _ = make_test_server(upstream)
+    result = call_tool(
+        mcp_srv, "garmin_data", {"data_type": "sleep", "end_date": "2026-02-02", "days": 2}
+    )
+    assert result == [
+        {
+            "daily_sleep_dto": {
+                "id": 17,
+                "calendar_date": "2026-02-01",
+                "sleep_start_timestamp_gmt": 1769893200000,
+            }
+        }
+    ]
+    upstream.connectapi.assert_called_once_with(
+        "/sleep-service/sleep/dailySleepSummariesByDate",
+        params={"startDate": "2026-02-01", "endDate": "2026-02-02"},
+    )
+
 
 EXPECTED_TOOLS = {
     "garmin_current_datetime",
@@ -55,19 +114,21 @@ def test_stdio_discovery_and_date_helper(entrypoint, legacy_env, tmp_path, caplo
         "PYTHONPATH": str(blockers),
         "GARMIN_EMAIL": "",
         "GARMIN_PASSWORD": "",
-        "GARTH_TOKEN": "",
-        "GARTH_SESSION_PATH": str(tmp_path / "missing_session"),
+        "GARMIN_PERSONAL_API_KEY": "",
+        "GARMIN_PERSONAL_API_KEY_FILE": str(tmp_path / "missing_key"),
     }
     if legacy_env:
-        env.update({
-            "SMTP_HOST": "smtp.example.invalid",
-            "SMTP_USER": "unused",
-            "SMTP_PASSWORD": "unused",
-            "SMTP_TO": "unused@example.invalid",
-            "LLM_API_KEY": "unused",
-            "LLM_API_BASE": "http://127.0.0.1:1/v1",
-            "OUTPUT_DIR": str(tmp_path / "unused_output"),
-        })
+        env.update(
+            {
+                "SMTP_HOST": "smtp.example.invalid",
+                "SMTP_USER": "unused",
+                "SMTP_PASSWORD": "unused",
+                "SMTP_TO": "unused@example.invalid",
+                "LLM_API_KEY": "unused",
+                "LLM_API_BASE": "http://127.0.0.1:1/v1",
+                "OUTPUT_DIR": str(tmp_path / "unused_output"),
+            }
+        )
 
     if entrypoint == "console":
         command = shutil.which("garmin-mcp", path=str(Path(sys.executable).parent))
@@ -108,11 +169,9 @@ def test_stdio_discovery_and_date_helper(entrypoint, legacy_env, tmp_path, caplo
     assert not (tmp_path / "unused_output").exists()
 
 
-def make_test_server(mock_client, *, display_name: str = "athlete", cache_ttl: int = 120):
+def make_test_server(mock_client, *, cache_ttl: int = 120):
     manager = server.GarminSessionManager(remote=True, cache_ttl_seconds=cache_ttl)
-    mock_client.oauth1_token = getattr(mock_client, "oauth1_token", object())
     manager._client = mock_client
-    manager._display_name = display_name
     return server.create_server(remote=True, session_manager=manager), manager
 
 
@@ -149,20 +208,33 @@ def test_activities_preserve_response_pagination_and_redact_gps():
     )
 
 
-def test_summary_report_aggregates_and_caches_mocked_garmin_data(monkeypatch):
-    day = date(2026, 2, 1)
-    samples = {
-        "DailySteps": [SimpleNamespace(total_steps=6000, total_distance=4500)],
-        "DailyStress": [SimpleNamespace(calendar_date=day, overall_stress_level=30)],
-        "DailySleep": [SimpleNamespace(value=80)],
-        "DailyHRV": [SimpleNamespace(last_night_avg=55)],
-        "DailyHydration": [SimpleNamespace(value_in_ml=2000)],
-        "DailyIntensityMinutes": [SimpleNamespace(moderate_value=20, vigorous_value=10)],
-        "WeightData": [SimpleNamespace(calendar_date=day, weight=70000)],
+def test_summary_report_aggregates_and_caches_mocked_garmin_data():
+    day = "2026-02-01"
+    responses = {
+        "/usersummary-service/usersummary/daily": {
+            "restingHeartRate": 50,
+            "averageStressLevel": 30,
+        },
+        f"/usersummary-service/stats/steps/daily/{day}/{day}": [
+            {"calendarDate": day, "totalSteps": 6000, "totalDistance": 4500}
+        ],
+        f"/usersummary-service/stats/stress/daily/{day}/{day}": [
+            {"calendarDate": day, "values": {"overallStressLevel": 30}}
+        ],
+        "/sleep-service/sleep/dailySleepSummariesByDate": [
+            {"calendarDate": day, "sleepScores": {"overall": {"value": 80}}}
+        ],
+        f"/hrv-service/hrv/daily/{day}/{day}": {
+            "hrvSummaries": [{"calendarDate": day, "lastNightAvg": 55}],
+        },
+        f"/usersummary-service/stats/hydration/daily/{day}/{day}": [
+            {"calendarDate": day, "valueInML": 2000}
+        ],
+        "/usersummary-service/v2/dailysummaries": {
+            "data": [{"calendarDate": day, "intensityMinutes": {"moderate": 20, "vigorous": 10}}],
+        },
+        f"/weight-service/weight/all/{day}/{day}": [{"calendarDate": day, "weight": 70000}],
     }
-    for name, values in samples.items():
-        monkeypatch.setattr(getattr(garth, name), "list", Mock(return_value=values))
-
     activities = [
         {
             "activityId": 42,
@@ -174,10 +246,10 @@ def test_summary_report_aggregates_and_caches_mocked_garmin_data(monkeypatch):
         },
         {"startTimeLocal": "2026-01-31 09:00:00"},
     ]
-    wellness = {"restingHeartRate": 50, "averageStressLevel": 30}
+    responses["/activitylist-service/activities/search/activities"] = activities
     client = Mock()
-    client.connectapi.side_effect = [wellness, activities]
-    mcp_srv, _ = make_test_server(client, display_name="athlete")
+    client.connectapi.side_effect = lambda path, **params: responses[path]
+    mcp_srv, _ = make_test_server(client)
 
     result = call_tool(
         mcp_srv, "garmin_summary_report", {"period": "daily", "end_date": "2026-02-01"}
@@ -197,7 +269,7 @@ def test_summary_report_aggregates_and_caches_mocked_garmin_data(monkeypatch):
     assert result["activities"]["total_count"] == 1
     assert result["strength_training"]["total_duration_min"] == 30
     client.connectapi.assert_any_call(
-        "/usersummary-service/usersummary/daily/athlete",
+        "/usersummary-service/usersummary/daily",
         params={"calendarDate": "2026-02-01"},
     )
 

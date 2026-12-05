@@ -3,15 +3,15 @@
 End-to-end smoke test for the hardened Garmin MCP server (stdio + local Streamable HTTP).
 
 Designed to run locally or inside GitHub Actions runners. In --live mode, verifies
-real Garmin Connect connectivity via GARTH_TOKEN without ever printing raw biometric
+real Garmin Connect connectivity via GARMIN_PERSONAL_API_KEY without ever printing raw biometric
 data, PII, or tokens to stdout.
 
 Usage:
     # Offline smoke test (stdio + 127.0.0.1 Streamable HTTP + auth/header checks)
     uv run python scripts/smoke_mcp.py
 
-    # Live Garmin Connect smoke test over stdio (requires GARTH_TOKEN env var)
-    GARTH_TOKEN=... uv run python scripts/smoke_mcp.py --live
+    # Live Garmin Connect smoke test over stdio (requires GARMIN_PERSONAL_API_KEY env var)
+    GARMIN_PERSONAL_API_KEY=... uv run python scripts/smoke_mcp.py --live
 """
 
 from __future__ import annotations
@@ -87,14 +87,13 @@ async def smoke_stdio(*, live: bool) -> None:
         "GARMIN_REDACT_PII": "true",
     }
     if live:
-        token = os.environ.get("GARTH_TOKEN", "").strip()
+        token = os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip()
         if not token:
-            raise RuntimeError("GARTH_TOKEN environment variable is required for --live mode")
-        env["GARTH_TOKEN"] = token
+            raise RuntimeError("GARMIN_PERSONAL_API_KEY environment variable is required for --live mode")
+        env["GARMIN_PERSONAL_API_KEY"] = token
     else:
-        env["GARTH_TOKEN"] = ""
-        env["GARMIN_EMAIL"] = ""
-        env["GARMIN_PASSWORD"] = ""
+        env["GARMIN_PERSONAL_API_KEY"] = ""
+        env["GARMIN_PERSONAL_API_KEY_FILE"] = ""
 
     params = StdioServerParameters(command=command, args=args, env=env)
     with anyio.fail_after(90):
@@ -245,7 +244,7 @@ def main() -> int:
     parser.add_argument(
         "--live",
         action="store_true",
-        help="Also exercise live Garmin Connect tools using GARTH_TOKEN (payloads redacted)",
+        help="Also exercise live Garmin Connect tools using GARMIN_PERSONAL_API_KEY (payloads redacted)",
     )
     args = parser.parse_args()
 

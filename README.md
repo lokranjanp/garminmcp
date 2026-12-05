@@ -1,6 +1,6 @@
 # Garmin MCP
 
-Hardened, read-only MCP server exposing Garmin Connect health and activity metrics via [garth](https://github.com/matin/garth) and [fastMCP](https://github.com/jlowin/fastmcp).
+Hardened, read-only MCP server exposing Garmin Connect health and activity metrics via the [Garmin Connect Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api/).
 
 Supports:
 - **Local / GitHub Actions `stdio` transport** (default, for Claude Desktop, Cursor, or LangGraph agents running in a GitHub Actions job)
@@ -12,22 +12,14 @@ Supports:
 - **Fail-closed remote authentication:** Remote HTTP mode refuses to start unless `MCP_AUTH_MODE` is configured (`github_oidc`, `bearer`, or `both`).
   - `github_oidc` verifies RS256 JWTs against GitHub's JWKS (`https://token.actions.githubusercontent.com/.well-known/jwks`), pinning `iss`, `aud`, `exp`, `nbf`, and `repository` (plus optional `ref`, `environment`, `job_workflow_ref`, `repository_owner`).
   - `bearer` uses constant-time (`hmac.compare_digest`) comparison and enforces a 32-character minimum secret length.
-- **In-memory Garmin auth with MFA:** Uses `GARTH_TOKEN` (base64 token bundle from `garth.client.dumps()`) loaded purely in memory—no Garmin password stored remotely and no plaintext token files written to disk. Password login is disabled by default in remote mode.
-- **Input & transport hardening:** Strict ISO `YYYY-MM-DD` date regexes, positive integer `activity_id`, URL-encoded display names, bounded pagination/date ranges, PII/GPS redaction by default (`GARMIN_REDACT_PII=true`), sanitized errors, security headers, Host/Origin checks, 64 KiB body limit, and sliding-window rate limiting.
+- **Garmin authentication.** The server exchanges a Personal API key for a bearer token in memory and renews the bearer token when Garmin responds with HTTP 401.
+- **Input & transport hardening:** Strict ISO `YYYY-MM-DD` dates, positive integer activity IDs, bounded pagination/date ranges, PII/GPS redaction by default (`GARMIN_REDACT_PII=true`), sanitized errors, security headers, Host/Origin checks, 64 KiB body limit, and sliding-window rate limiting.
 
-## Generating `GARTH_TOKEN` (One-Time Local Setup)
+## Garmin Connect Personal API key
 
-Enable MFA on your Garmin account, then generate a base64 token bundle locally:
+Create a Personal API key in [Garmin Connect Web settings](https://connect.garmin.com/app/settings/personalApiToken). Pass it as `GARMIN_PERSONAL_API_KEY` from your secret store. For a local installation, you can instead store just the key in `~/.config/garmin/connect-personal-api-key` with permissions `0600` or set `GARMIN_PERSONAL_API_KEY_FILE` to a different owner-readable file.
 
-```bash
-# Convert an existing ~/.garth session:
-uv run python scripts/export_garth_token.py --from-session ~/.garth
-
-# Or log in interactively (prompts for password and MFA code):
-uv run python scripts/export_garth_token.py --login
-```
-
-Store the resulting token in your GitHub Actions Secrets (or container secret store) as `GARTH_TOKEN`.
+The key is exchanged directly with Garmin. Access tokens last up to 24 hours and stay in memory. A key can be valid for up to a year. Replace it in your secret store when it expires. [Garmin Personal API FAQ](https://developer.garmin.com/gc-developer-program/personal/personal-faq/)
 
 ## Remote Deployment (Docker / Streamable HTTP)
 
@@ -42,7 +34,7 @@ docker build -t garmin-mcp .
 | Variable | Description |
 | --- | --- |
 | `MCP_TRANSPORT` | `streamable-http` (set in `Dockerfile`) |
-| `GARTH_TOKEN` | Base64 `garth` token bundle (stored as a secret) |
+| `GARMIN_PERSONAL_API_KEY` | Garmin Connect Personal API key (stored as a secret) |
 | `MCP_AUTH_MODE` | `github_oidc`, `bearer`, or `both` |
 | `MCP_OIDC_AUDIENCE` | Required for `github_oidc` (e.g., `https://your-mcp-host.example`) |
 | `GITHUB_ALLOWED_REPOS` | Required for `github_oidc` (comma-separated `owner/repo`) |
@@ -76,18 +68,10 @@ Use the **full path** to `uv` (e.g., `which uv`). Pin to a specific commit SHA w
       "command": "/Users/YOUR_USER/.local/bin/uv",
       "args": ["tool", "run", "--from", "git+https://github.com/lokranjanp/garminmcp@<COMMIT_SHA>", "garmin-mcp"],
       "env": {
-        "GARTH_TOKEN": "<base64-token-from-export_garth_token.py>"
+        "GARMIN_PERSONAL_API_KEY_FILE": "/Users/YOUR_USER/.config/garmin/connect-personal-api-key"
       }
     }
   }
-}
-```
-
-Or use a saved local session directory:
-
-```json
-{
-  "GARTH_SESSION_PATH": "/Users/YOUR_USER/.garth"
 }
 ```
 
@@ -106,6 +90,8 @@ See [reconfiguration guidance](scripts/clear-and-reconfigure.md) after updating 
 9. `garmin_daily_summary` — One-day wellness biomarkers for `YYYY-MM-DD`.
 10. `garmin_resting_heart_rate` — Resting heart rate over 1..90 days.
 11. `garmin_summary_report` — Aggregated biomarker and activity summary (`daily`, `weekly`, `biweekly`, `monthly`; 120s TTL cache).
+
+Weekly series aggregate the documented daily values into weeks beginning on Monday. The combined Body Battery and stress tool returns the Personal API's Body Battery chart and daily stress aggregate.
 
 ## Development Checks
 

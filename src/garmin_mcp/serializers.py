@@ -1,4 +1,4 @@
-"""Serialize garth dataclasses and Pydantic models to JSON-friendly dicts with PII redaction."""
+"""Serialize Garmin responses to JSON with PII redaction."""
 
 import dataclasses
 import json
@@ -49,6 +49,11 @@ SENSITIVE_FIELDS: frozenset[str] = frozenset({
     "access_token",
     "refresh_token",
     "authorization",
+    "di_token",
+    "di_refresh_token",
+    "profile_image_url_large",
+    "profile_image_url_medium",
+    "profile_image_url_small",
 })
 
 _MAX_SERIALIZATION_DEPTH = 32

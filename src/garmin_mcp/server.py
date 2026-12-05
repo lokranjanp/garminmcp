@@ -1,5 +1,5 @@
 """
-Garmin MCP server: hardened read-only tools to pull metrics from Garmin Connect via garth.
+Read-only MCP tools for the Garmin Connect Personal API.
 
 Supports:
   - Local stdio transport (default, MCP_TRANSPORT=stdio)
@@ -7,12 +7,7 @@ Supports:
     fail-closed GitHub OIDC JWT / Bearer authentication and HTTP security middleware
     for Cloudflare / cloud container deployments.
 
-Garmin auth priority:
-  1. Existing authenticated client in memory.
-  2. GARTH_TOKEN env var (base64 token bundle from garth.client.dumps(); recommended
-     for remote deployments — works with MFA and writes no files to disk).
-  3. GARTH_SESSION_PATH directory (or ~/.garth in stdio mode only).
-  4. GARMIN_EMAIL / GARMIN_PASSWORD (stdio mode only, unless GARMIN_ALLOW_PASSWORD_LOGIN=true).
+Garmin authentication uses GARMIN_PERSONAL_API_KEY with in-memory bearer tokens.
 """
 
 from __future__ import annotations
@@ -25,15 +20,18 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import anyio
+import httpx
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import TokenVerifier
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+from .health_data import METRIC_PERIODS, health_data, metric_series, snake_keys
+from .personal_api import GarminAuthError, PersonalApiClient, PROFILE_PATH, daily_summary, summaries
 from .security import (
     _parse_bool,
     apply_http_security_middleware,
@@ -56,34 +54,12 @@ MAX_ACTIVITY_START = 10_000
 MAX_ACTIVITY_LIMIT = 100
 MAX_ACTIVITY_ID = (1 << 63) - 1
 
-_METRIC_MAP: dict[tuple[str, str], tuple[str, str]] = {
-    ("steps", "daily"): ("garth.DailySteps", "list"),
-    ("steps", "weekly"): ("garth.WeeklySteps", "list"),
-    ("sleep", "daily"): ("garth.DailySleep", "list"),
-    ("stress", "daily"): ("garth.DailyStress", "list"),
-    ("stress", "weekly"): ("garth.WeeklyStress", "list"),
-    ("hydration", "daily"): ("garth.DailyHydration", "list"),
-    ("intensity_minutes", "daily"): ("garth.DailyIntensityMinutes", "list"),
-    ("intensity_minutes", "weekly"): ("garth.WeeklyIntensityMinutes", "list"),
-    ("hrv", "daily"): ("garth.DailyHRV", "list"),
-}
-
-_DATA_CLASS_MAP: dict[str, str] = {
-    "sleep": "SleepData",
-    "hrv": "HRVData",
-    "weight": "WeightData",
-}
-
 _SUMMARY_PERIOD_DAYS: dict[str, int] = {
     "daily": 1,
     "weekly": 7,
     "biweekly": 14,
     "monthly": 30,
 }
-
-
-class GarminAuthError(RuntimeError):
-    """Raised when Garmin Connect authentication is missing or fails."""
 
 
 class InputValidationError(ValueError):
@@ -100,7 +76,10 @@ def _error_json(code: str, message: str) -> str:
 
 def _safe_error(code: str, message: str, exc: Exception) -> str:
     """Log exception type server-side without sensitive payloads and return a generic error."""
-    logger.warning("Garmin tool error [%s]: %s", code, type(exc).__name__)
+    if isinstance(exc, httpx.HTTPStatusError):
+        logger.warning("Garmin tool error [%s]: HTTP %d", code, exc.response.status_code)
+    else:
+        logger.warning("Garmin tool error [%s]: %s", code, type(exc).__name__)
     return _error_json(code, message)
 
 
@@ -138,32 +117,11 @@ def _validate_int_range(
     return value
 
 
-def _resolve_garth_class(dotted: str) -> Any:
-    """Resolve 'garth.ClassName' from the static allowlist to the actual class object."""
-    import garth as _g
-
-    _, cls_name = dotted.split(".", 1)
-    return getattr(_g, cls_name)
-
-
-def _save_session_restricted(client: Any, session_path: str) -> None:
-    """Persist garth session files with owner-only filesystem permissions (0700 / 0600)."""
-    expanded = os.path.expanduser(session_path)
-    os.makedirs(expanded, mode=0o700, exist_ok=True)
-    os.chmod(expanded, 0o700)
-    client.dump(expanded)
-    for filename in ("oauth1_token.json", "oauth2_token.json"):
-        filepath = os.path.join(expanded, filename)
-        if os.path.isfile(filepath):
-            os.chmod(filepath, 0o600)
-
-
 class GarminSessionManager:
     """
     Thread-safe, instance-scoped Garmin Connect session manager.
 
-    Avoids mutating garth's process-wide singleton client and serializes calls so
-    garth's synchronous HTTP session and OAuth2 token refresh cannot race across
+    Serializes calls so the HTTP session and OAuth token exchange cannot race across
     concurrent requests.
     """
 
@@ -174,117 +132,44 @@ class GarminSessionManager:
         timeout: int = DEFAULT_GARMIN_TIMEOUT_SECONDS,
         cache_ttl_seconds: int = DEFAULT_SUMMARY_CACHE_TTL_SECONDS,
     ) -> None:
-        self._remote = remote
         self._timeout = timeout
+        self._remote = remote
         self._cache_ttl_seconds = cache_ttl_seconds
         self._lock = threading.RLock()
-        self._client: Any = None
-        self._display_name: str | None = None
+        self._client: PersonalApiClient | None = None
         self._summary_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
     def reset(self) -> None:
         with self._lock:
-            self._client = None
-            self._display_name = None
+            if self._client is not None:
+                self._client.close()
+                self._client = None
             self._summary_cache.clear()
 
     def clear_caches(self) -> None:
         with self._lock:
             self._summary_cache.clear()
 
-    def _authenticate_unlocked(self) -> Any:
-        if self._client is not None and getattr(self._client, "oauth1_token", None):
-            return self._client
-
-        import garth as _g
-
-        # Create an isolated Client instance; avoid letting GARTH_HOME and GARTH_TOKEN collide.
-        token_b64 = os.environ.get("GARTH_TOKEN", "").strip()
+    def _authenticate_unlocked(self) -> PersonalApiClient:
         if self._client is None:
-            if token_b64 and os.environ.get("GARTH_HOME"):
-                raise GarminAuthError("GARTH_TOKEN and GARTH_HOME cannot both be set")
-            try:
-                client = _g.Client()
-                client.configure(timeout=self._timeout)
-                self._client = client
-            except Exception as exc:
-                raise GarminAuthError("Failed to initialize Garmin client") from exc
-
-        client = self._client
-        if getattr(client, "oauth1_token", None):
-            return client
-
-        # 1. Explicit in-memory base64 token bundle (preferred for remote/Cloudflare)
-        if token_b64:
-            try:
-                client.loads(token_b64)
-            except Exception as exc:
-                raise GarminAuthError("Failed to load GARTH_TOKEN bundle") from exc
-            if getattr(client, "oauth1_token", None):
-                return client
-
-        # 2. Saved session directory (explicit GARTH_SESSION_PATH; ~/.garth only in stdio mode)
-        session_path_env = os.environ.get("GARTH_SESSION_PATH", "").strip()
-        session_path = (
-            session_path_env
-            if session_path_env
-            else ("" if self._remote else os.path.expanduser("~/.garth"))
-        )
-        if session_path and os.path.isdir(os.path.expanduser(session_path)):
-            try:
-                client.load(os.path.expanduser(session_path))
-                if getattr(client, "oauth1_token", None):
-                    return client
-            except Exception:
-                logger.warning("Failed to resume Garmin session from configured directory")
-
-        # 3. Password login: disabled by default in remote mode to encourage MFA + GARTH_TOKEN
-        allow_password = (not self._remote) or _parse_bool(
-            os.environ.get("GARMIN_ALLOW_PASSWORD_LOGIN"), default=False
-        )
-        email = os.environ.get("GARMIN_EMAIL", "").strip()
-        password = os.environ.get("GARMIN_PASSWORD", "")
-        if allow_password and email and password:
-            try:
-                client.login(email, password)
-            except Exception as exc:
-                raise GarminAuthError("Garmin credential login failed") from exc
-            if not self._remote and session_path:
+            api_key = os.environ.get("GARMIN_PERSONAL_API_KEY", "").strip()
+            key_file = os.environ.get("GARMIN_PERSONAL_API_KEY_FILE", "").strip()
+            if not api_key and (key_file or not self._remote):
+                path = Path(key_file or "~/.config/garmin/connect-personal-api-key").expanduser()
                 try:
-                    _save_session_restricted(client, session_path)
-                except Exception:
-                    logger.warning("Failed to save Garmin session locally")
-            return client
+                    api_key = path.read_text(encoding="utf-8").strip()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    raise GarminAuthError("Could not read the Garmin Personal API key file.") from None
+            if not api_key:
+                raise GarminAuthError("Set GARMIN_PERSONAL_API_KEY to a Garmin Connect Personal API key.")
+            self._client = PersonalApiClient(api_key, timeout=self._timeout)
+        return self._client
 
-        raise GarminAuthError(
-            "Garmin authentication is not configured. Set GARTH_TOKEN (recommended for remote) "
-            "or GARTH_SESSION_PATH."
-        )
-
-    def ensure_client(self) -> Any:
+    def ensure_client(self) -> PersonalApiClient:
         with self._lock:
             return self._authenticate_unlocked()
-
-    def get_encoded_display_name(self, client: Any) -> str:
-        """Return URL-encoded Garmin display name scoped to this session manager."""
-        with self._lock:
-            if self._display_name is None:
-                name: str | None = None
-                try:
-                    from garth import UserProfile
-
-                    profile = UserProfile.get(client=client)
-                    name = getattr(profile, "display_name", None) or getattr(
-                        profile, "userName", None
-                    )
-                except Exception:
-                    name = None
-                if not name:
-                    name = getattr(client, "username", None)
-                if not name or not isinstance(name, str):
-                    raise GarminAuthError("Unable to resolve Garmin display name")
-                self._display_name = name
-            return quote(self._display_name, safe="")
 
     def run_with_client(self, fn: Callable[[Any], Any]) -> Any:
         with self._lock:
@@ -345,27 +230,12 @@ def _collect_period_summary(
     if cached is not None:
         return dict(cached)
 
-    from garth import (
-        DailyHRV,
-        DailyHydration,
-        DailyIntensityMinutes,
-        DailySleep,
-        DailySteps,
-        DailyStress,
-        WeightData,
-    )
-
     num_days = (end_date - start_date).days + 1
-    encoded_display = manager.get_encoded_display_name(client)
 
     daily_summaries = []
     for i in range(num_days):
         d = start_date + timedelta(days=i)
-        ds = _safe_call(
-            client.connectapi,
-            f"/usersummary-service/usersummary/daily/{encoded_display}",
-            params={"calendarDate": d.isoformat()},
-        )
+        ds = _safe_call(daily_summary, client, d)
         if isinstance(ds, dict):
             daily_summaries.append(ds)
 
@@ -383,23 +253,24 @@ def _collect_period_summary(
     bb_high_vals = [s.get("bodyBatteryHighestValue") for s in daily_summaries]
     bb_low_vals = [s.get("bodyBatteryLowestValue") for s in daily_summaries]
 
-    steps = _safe_call(DailySteps.list, end=end_date, period=num_days, client=client) or []
-    stress = _safe_call(DailyStress.list, end=end_date, period=num_days, client=client) or []
-    sleep = _safe_call(DailySleep.list, end=end_date, period=num_days, client=client) or []
-    hrv = _safe_call(DailyHRV.list, end=end_date, period=min(num_days, 28), client=client) or []
-    hydration = _safe_call(DailyHydration.list, end=end_date, period=num_days, client=client) or []
-    intensity = (
-        _safe_call(DailyIntensityMinutes.list, end=end_date, period=num_days, client=client) or []
-    )
-    weights = _safe_call(WeightData.list, end=end_date, days=num_days, client=client) or []
+    def series(metric: str, count: int = num_days) -> list[dict]:
+        return _safe_call(metric_series, client, metric, "daily", end_date, count) or []
 
-    total_steps = sum(s.total_steps for s in steps if s.total_steps)
-    total_distance_m = sum(s.total_distance for s in steps if s.total_distance)
-    sleep_scores = [s.value for s in sleep if s.value is not None]
-    hrv_avgs = [h.last_night_avg for h in hrv if h.last_night_avg is not None]
-    hydration_ml = [h.value_in_ml for h in hydration if h.value_in_ml is not None]
-    moderate_mins = sum(i.moderate_value or 0 for i in intensity)
-    vigorous_mins = sum(i.vigorous_value or 0 for i in intensity)
+    steps = series("steps")
+    stress = series("stress")
+    sleep = series("sleep")
+    hrv = series("hrv", min(num_days, 28))
+    hydration = series("hydration")
+    intensity = series("intensity_minutes")
+    weights = _safe_call(health_data, client, "weight", None, end_date, num_days) or []
+
+    total_steps = sum(row.get("total_steps") or 0 for row in steps)
+    total_distance_m = sum(row.get("total_distance") or 0 for row in steps)
+    sleep_scores = [row["value"] for row in sleep if row.get("value") is not None]
+    hrv_avgs = [row["last_night_avg"] for row in hrv if row.get("last_night_avg") is not None]
+    hydration_ml = [row["value_in_ml"] for row in hydration if row.get("value_in_ml") is not None]
+    moderate_mins = sum(row.get("moderate_value") or 0 for row in intensity)
+    vigorous_mins = sum(row.get("vigorous_value") or 0 for row in intensity)
 
     activities_raw = _safe_call(
         client.connectapi,
@@ -436,7 +307,7 @@ def _collect_period_summary(
             "max_hr": sa.get("maxHR"),
         })
 
-    weight_entries = [{"date": w.calendar_date.isoformat(), "weight_g": w.weight} for w in weights]
+    weight_entries = [{"date": w.get("calendar_date"), "weight_g": w.get("weight")} for w in weights]
 
     summary = {
         "period": {"start": start_date.isoformat(), "end": end_date.isoformat(), "days": num_days},
@@ -453,7 +324,7 @@ def _collect_period_summary(
         "stress": {
             "avg_stress_level": _avg(stress_avg_vals),
             "daily_stress_levels": [
-                {"date": s.calendar_date.isoformat(), "level": s.overall_stress_level}
+                {"date": s.get("calendar_date"), "level": s.get("overall_stress_level")}
                 for s in stress
             ],
         },
@@ -527,8 +398,8 @@ def create_server(
     server = FastMCP(
         "Garmin Connect",
         instructions=(
-            "Read-only Garmin Connect health and activity metrics via garth. "
-            "Garmin authentication is configured server-side via GARTH_TOKEN or GARTH_SESSION_PATH."
+            "Read-only Garmin Connect health and activity metrics. "
+            "Garmin authentication is configured server-side via GARMIN_PERSONAL_API_KEY."
         ),
         auth=auth,
         mask_error_details=True,
@@ -566,40 +437,28 @@ def create_server(
     # 2. User profile / settings
     # ═══════════════════════════════════════════════════════════════════════
 
+    async def profile_settings() -> str:
+        try:
+            profile = await anyio.to_thread.run_sync(
+                manager.run_with_client, lambda client: client.connectapi(PROFILE_PATH)
+            )
+        except GarminAuthError as exc:
+            return _safe_error("auth_error", str(exc), exc)
+        except Exception as exc:
+            return _safe_error("upstream_error", "Failed to fetch Garmin profile settings", exc)
+        if not isinstance(profile, dict) or not profile:
+            return _error_json("upstream_error", "Garmin returned no profile settings.")
+        return serialize_payload(snake_keys(profile), redact_pii=_should_redact_pii())
+
     @server.tool()
     async def garmin_user_profile() -> str:
-        """Get the current user's Garmin Connect profile (display name, timezone, etc.)."""
-        def _fetch(client: Any) -> Any:
-            from garth import UserProfile
-
-            return UserProfile.get(client=client)
-
-        try:
-            profile = await anyio.to_thread.run_sync(manager.run_with_client, _fetch)
-        except GarminAuthError as exc:
-            return _safe_error("auth_error", "Garmin authentication failed", exc)
-        except Exception as exc:
-            return _safe_error("upstream_error", "Failed to fetch Garmin user profile", exc)
-        return serialize_payload(profile, redact_pii=_should_redact_pii())
+        """Get the current user's profile settings, including display name and time zone."""
+        return await profile_settings()
 
     @server.tool()
     async def garmin_user_settings() -> str:
         """Get the current user's Garmin Connect settings (units, preferences, etc.)."""
-        def _fetch(client: Any) -> Any:
-            try:
-                from garth import UserSettings
-
-                return UserSettings.get(client=client)
-            except Exception:
-                return client.connectapi("/userprofile-service/usersettings")
-
-        try:
-            settings = await anyio.to_thread.run_sync(manager.run_with_client, _fetch)
-        except GarminAuthError as exc:
-            return _safe_error("auth_error", "Garmin authentication failed", exc)
-        except Exception as exc:
-            return _safe_error("upstream_error", "Failed to fetch Garmin user settings", exc)
-        return serialize_payload(settings, redact_pii=_should_redact_pii())
+        return await profile_settings()
 
     # ═══════════════════════════════════════════════════════════════════════
     # 3. garmin_metric – consolidated daily/weekly stats
@@ -621,12 +480,10 @@ def create_server(
         count: number of days or weeks to fetch (1..90, default 7).
         """
         try:
-            key = (metric.lower().strip(), period.lower().strip())
-            if key not in _METRIC_MAP:
-                valid = sorted({f"{m}/{p}" for m, p in _METRIC_MAP})
-                raise InputValidationError(
-                    f"Unknown metric/period '{metric}/{period}'. Valid: {valid}"
-                )
+            metric = metric.lower().strip()
+            period = period.lower().strip()
+            if period not in METRIC_PERIODS.get(metric, ()):
+                raise InputValidationError("Unsupported Garmin metric and period combination.")
             parsed_end = _parse_iso_date(end_date, field="end_date")
             validated_count = _validate_int_range(
                 count, field="count", minimum=1, maximum=MAX_METRIC_COUNT
@@ -634,15 +491,13 @@ def create_server(
         except InputValidationError as exc:
             return _error_json("invalid_input", str(exc))
 
-        cls_path, method = _METRIC_MAP[key]
-        end_iso = parsed_end.isoformat() if parsed_end else None
-
-        def _fetch(client: Any) -> Any:
-            cls = _resolve_garth_class(cls_path)
-            return getattr(cls, method)(end=end_iso, period=validated_count, client=client)
-
         try:
-            data = await anyio.to_thread.run_sync(manager.run_with_client, _fetch)
+            data = await anyio.to_thread.run_sync(
+                manager.run_with_client,
+                lambda client: metric_series(
+                    client, metric, period, parsed_end or date.today(), validated_count
+                ),
+            )
         except GarminAuthError as exc:
             return _safe_error("auth_error", "Garmin authentication failed", exc)
         except Exception as exc:
@@ -683,67 +538,18 @@ def create_server(
         except InputValidationError as exc:
             return _error_json("invalid_input", str(exc))
 
-        if dt == "body_battery_events":
-            target_iso = (parsed_day or date.today()).isoformat()
-
-            def _fetch_bb_events(client: Any) -> Any:
-                return client.connectapi(
-                    f"/wellness-service/wellness/bodyBattery/events/{target_iso}"
-                )
-
-            try:
-                raw = await anyio.to_thread.run_sync(manager.run_with_client, _fetch_bb_events)
-            except GarminAuthError as exc:
-                return _safe_error("auth_error", "Garmin authentication failed", exc)
-            except Exception as exc:
-                return _safe_error(
-                    "upstream_error", "Failed to fetch Body Battery events", exc
-                )
-            if not raw:
-                return json.dumps({"message": "No Body Battery events for this day"})
-            return serialize_payload(raw, redact_pii=_should_redact_pii())
-
-        if dt == "body_battery_stress":
-            target_iso = (parsed_day or date.today()).isoformat()
-
-            def _fetch_bb_stress(client: Any) -> Any:
-                from garth import DailyBodyBatteryStress
-
-                return DailyBodyBatteryStress.get(target_iso, client=client)
-
-            try:
-                data = await anyio.to_thread.run_sync(manager.run_with_client, _fetch_bb_stress)
-            except GarminAuthError as exc:
-                return _safe_error("auth_error", "Garmin authentication failed", exc)
-            except Exception as exc:
-                return _safe_error(
-                    "upstream_error", "Failed to fetch Body Battery/stress data", exc
-                )
-            if data is None:
-                return json.dumps({"message": "No Body Battery/stress data for this day"})
-            return serialize_payload(data, redact_pii=_should_redact_pii())
-
-        cls_name = _DATA_CLASS_MAP[dt]
-        day_iso = parsed_day.isoformat() if parsed_day else None
-        end_iso = parsed_end.isoformat() if parsed_end else None
-
-        def _fetch_data(client: Any) -> Any:
-            import garth as _g
-
-            cls = getattr(_g, cls_name)
-            if day_iso:
-                return cls.get(day_iso, client=client)
-            return cls.list(end=end_iso, days=validated_days, client=client)
-
         try:
-            data = await anyio.to_thread.run_sync(manager.run_with_client, _fetch_data)
+            data = await anyio.to_thread.run_sync(
+                manager.run_with_client,
+                lambda client: health_data(client, dt, parsed_day, parsed_end or date.today(), validated_days),
+            )
         except GarminAuthError as exc:
             return _safe_error("auth_error", "Garmin authentication failed", exc)
         except Exception as exc:
             return _safe_error("upstream_error", f"Failed to fetch Garmin {dt} data", exc)
 
-        if day_iso and data is None:
-            return json.dumps({"message": f"No {dt} data for {day_iso}"})
+        if not data and (parsed_day or dt.startswith("body_battery_")):
+            return json.dumps({"message": f"No {dt} data for {parsed_day or date.today()}"})
         return serialize_payload(data, redact_pii=_should_redact_pii())
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -820,7 +626,7 @@ def create_server(
     async def garmin_activity_types() -> str:
         """List all Garmin activity types (running, cycling, strength_training, etc.)."""
         def _fetch(client: Any) -> Any:
-            return client.connectapi("/activity-service/activity/activityTypes")
+            return client.connectapi("/activity-service/activity/activityTypes/simple")
 
         try:
             result = await anyio.to_thread.run_sync(manager.run_with_client, _fetch)
@@ -850,17 +656,10 @@ def create_server(
             return _error_json("invalid_input", str(exc))
 
         assert parsed_day is not None
-        day_iso = parsed_day.isoformat()
-
-        def _fetch(client: Any) -> Any:
-            encoded_display = manager.get_encoded_display_name(client)
-            return client.connectapi(
-                f"/usersummary-service/usersummary/daily/{encoded_display}",
-                params={"calendarDate": day_iso},
-            )
-
         try:
-            result = await anyio.to_thread.run_sync(manager.run_with_client, _fetch)
+            result = await anyio.to_thread.run_sync(
+                manager.run_with_client, lambda client: daily_summary(client, parsed_day)
+            )
         except GarminAuthError as exc:
             return _safe_error("auth_error", "Garmin authentication failed", exc)
         except Exception as exc:
@@ -888,15 +687,12 @@ def create_server(
         start = end - timedelta(days=validated_days - 1)
 
         def _fetch(client: Any) -> Any:
-            encoded_display = manager.get_encoded_display_name(client)
-            return client.connectapi(
-                f"/userstats-service/wellness/daily/{encoded_display}",
-                params={
-                    "fromDate": start.isoformat(),
-                    "untilDate": end.isoformat(),
-                    "metricId": "60",
-                },
-            )
+            rows = summaries(client, start, end)
+            return [
+                {"calendarDate": row["calendarDate"], "value": row["heartRate"]["restingValue"]}
+                for row in rows
+                if row.get("calendarDate") and (row.get("heartRate") or {}).get("restingValue") is not None
+            ]
 
         try:
             result = await anyio.to_thread.run_sync(manager.run_with_client, _fetch)
