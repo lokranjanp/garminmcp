@@ -3,7 +3,7 @@
   "name": "io.github.lokranjanp/garminmcp",
   "title": "Garmin Connect MCP",
   "description": "Read-only MCP server for Garmin Connect health, sleep, HRV, and activities via the Personal API.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "websiteUrl": "https://github.com/lokranjanp/garminmcp",
   "repository": {
     "url": "https://github.com/lokranjanp/garminmcp",
@@ -14,8 +14,8 @@
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
-      "identifier": "garminmcp",
-      "version": "0.2.0",
+      "identifier": "garminmcplocal",
+      "version": "0.2.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -48,7 +48,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/lokranjanp/garminmcp:0.2.0",
+      "identifier": "ghcr.io/lokranjanp/garminmcp:0.2.1",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"

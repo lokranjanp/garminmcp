@@ -83,14 +83,14 @@ If you previously ran an older `garth`-based build:
 
 ## Quick Start (`stdio` MCP Clients)
 
-### Option 1: PyPI via `uvx` *(recommended once released)*
+### Option 1: PyPI via `uvx` *(recommended)*
 
 ```json
 {
   "mcpServers": {
     "garmin": {
       "command": "/Users/YOUR_USER/.local/bin/uvx",
-      "args": ["garminmcp"],
+      "args": ["garminmcplocal"],
       "env": {
         "GARMIN_PERSONAL_API_KEY_FILE": "/Users/YOUR_USER/.config/garmin/connect-personal-api-key"
       }
@@ -99,7 +99,7 @@ If you previously ran an older `garth`-based build:
 }
 ```
 
-> Use the **full path** to `uvx` or `uv` (check with `which uvx` / `which uv`) for GUI clients like Claude Desktop on macOS. Both `garminmcp` and `garmin-mcp` console scripts are provided.
+> Use the **full path** to `uvx` or `uv` (check with `which uvx` / `which uv`) for GUI clients like Claude Desktop on macOS. The PyPI distribution is published as `garminmcplocal` and provides the `garminmcplocal`, `garminmcp`, and `garmin-mcp` console scripts.
 
 ### Option 2: GitHub (Pinned Commit SHA)
 
@@ -132,7 +132,7 @@ If you previously ran an older `garth`-based build:
         "run", "-i", "--rm",
         "-e", "MCP_TRANSPORT=stdio",
         "-e", "GARMIN_PERSONAL_API_KEY",
-        "ghcr.io/lokranjanp/garminmcp:0.2.0"
+        "ghcr.io/lokranjanp/garminmcp:0.2.1"
       ],
       "env": {
         "GARMIN_PERSONAL_API_KEY": "your-personal-api-key"
@@ -230,7 +230,7 @@ docker build -t garmin-mcp .
 
 This repository is pre-configured to publish once to the **Official MCP Registry** (which automatically syndicates to downstream directories such as **PulseMCP**, **Glama**, **LobeHub**, and the **GitHub / VS Code MCP ecosystem**):
 
-- **[server.json](server.json):** Official MCP Registry manifest (`2025-12-11` schema) under `io.github.lokranjanp/garminmcp`, declaring both PyPI (`garminmcp` via `uvx`) and GHCR OCI (`ghcr.io/lokranjanp/garminmcp`) packages.
+- **[server.json](server.json):** Official MCP Registry manifest (`2025-12-11` schema) under `io.github.lokranjanp/garminmcp`, declaring both PyPI (`garminmcplocal` via `uvx`) and GHCR OCI (`ghcr.io/lokranjanp/garminmcp`) packages.
 - **Ownership verification markers:**
   - PyPI README marker `<!-- mcp-name: io.github.lokranjanp/garminmcp -->` at the top of this file.
   - OCI image label `io.modelcontextprotocol.server.name="io.github.lokranjanp/garminmcp"` in [Dockerfile](Dockerfile).
@@ -239,13 +239,13 @@ This repository is pre-configured to publish once to the **Official MCP Registry
 
 ### Release Checklist
 
-1. **One-time PyPI Trusted Publisher setup:** On [pypi.org](https://pypi.org/manage/account/publishing/), add a pending Trusted Publisher for project `garminmcp`, owner `lokranjanp`, repo `garminmcp`, workflow `publish.yml`, environment `pypi`.
+1. **One-time PyPI Trusted Publisher setup:** On [pypi.org](https://pypi.org/manage/account/publishing/), add a pending Trusted Publisher for project `garminmcplocal`, owner `lokranjanp`, repo `garminmcp`, workflow `publish.yml`, environment `pypi`.
 2. **Tag and push a release** matching `pyproject.toml` and `server.json`:
    ```bash
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v0.2.1
+   git push origin v0.2.1
    ```
-   GitHub Actions will validate manifests & tests, publish `garminmcp` to PyPI, push multi-arch images to `ghcr.io/lokranjanp/garminmcp:0.2.0`, and publish `server.json` to the Official MCP Registry.
+   GitHub Actions will validate manifests & tests, publish `garminmcplocal` to PyPI, push multi-arch images to `ghcr.io/lokranjanp/garminmcp:0.2.1`, and publish `server.json` to the Official MCP Registry.
 3. **Verify listing:**
    ```bash
    curl "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.lokranjanp/garminmcp"

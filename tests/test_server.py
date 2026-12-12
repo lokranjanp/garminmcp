@@ -99,7 +99,7 @@ REMOVED_DANGEROUS_TOOLS = {
 }
 
 
-@pytest.mark.parametrize("entrypoint", ["console", "module"])
+@pytest.mark.parametrize("entrypoint", ["garminmcplocal", "console", "module"])
 @pytest.mark.parametrize("legacy_env", [False, True])
 def test_stdio_discovery_and_date_helper(entrypoint, legacy_env, tmp_path, caplog):
     # Make optional libraries unavailable even when installed on the developer's machine.
@@ -130,7 +130,11 @@ def test_stdio_discovery_and_date_helper(entrypoint, legacy_env, tmp_path, caplo
             }
         )
 
-    if entrypoint == "console":
+    if entrypoint == "garminmcplocal":
+        command = shutil.which("garminmcplocal", path=str(Path(sys.executable).parent))
+        assert command is not None, "Install the project before running the tests"
+        args = []
+    elif entrypoint == "console":
         command = shutil.which("garmin-mcp", path=str(Path(sys.executable).parent))
         assert command is not None, "Install the project before running the tests"
         args = []
@@ -312,11 +316,12 @@ def test_mcp_registry_manifests_are_aligned():
     assert server_name == "io.github.lokranjanp/garminmcp"
     assert 1 <= len(server_manifest["description"]) <= 100
     assert f'version = "{version}"' in pyproject_text
-    assert 'name = "garminmcp"' in pyproject_text
+    assert 'name = "garminmcplocal"' in pyproject_text
+    assert 'garminmcplocal = "garmin_mcp.server:run"' in pyproject_text
     assert 'license = "Apache-2.0"' in pyproject_text
 
     pypi_pkg = next(p for p in server_manifest["packages"] if p["registryType"] == "pypi")
-    assert pypi_pkg["identifier"] == "garminmcp"
+    assert pypi_pkg["identifier"] == "garminmcplocal"
     assert pypi_pkg["version"] == version
 
     oci_pkg = next(p for p in server_manifest["packages"] if p["registryType"] == "oci")

@@ -501,8 +501,8 @@ wheels = [
 ]
 
 [[package]]
-name = "garminmcp"
-version = "0.2.0"
+name = "garminmcplocal"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },

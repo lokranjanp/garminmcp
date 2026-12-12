@@ -13,7 +13,7 @@ Keep one `garmin` server entry (remove any legacy `GARMIN_EMAIL`, `GARMIN_PASSWO
   "mcpServers": {
     "garmin": {
       "command": "/Users/YOUR_USER/.local/bin/uvx",
-      "args": ["garminmcp"],
+      "args": ["garminmcplocal"],
       "env": {
         "GARMIN_PERSONAL_API_KEY_FILE": "/Users/YOUR_USER/.config/garmin/connect-personal-api-key"
       }
