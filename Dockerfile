@@ -17,6 +17,12 @@ RUN uv sync --locked --no-dev --no-editable
 
 FROM python:3.12-slim AS runtime
 
+LABEL org.opencontainers.image.title="Garmin MCP" \
+      org.opencontainers.image.description="Hardened, read-only MCP server for the official Garmin Connect Personal API" \
+      org.opencontainers.image.source="https://github.com/lokranjanp/garminmcp" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.modelcontextprotocol.server.name="io.github.lokranjanp/garminmcp"
+
 RUN groupadd --gid 10001 app && \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin app
 

@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=61", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "garmin-mcp"
-version = "0.1.0"
-description = "A read-only MCP server for the Garmin Connect Personal API"
+name = "garminmcp"
+version = "0.2.0"
+description = "Hardened, read-only MCP server for the official Garmin Connect Personal API (health, sleep, HRV, stress, Body Battery, and activities)"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
@@ -14,16 +14,28 @@ authors = [
 maintainers = [
     { name = "Lokranjan" },
 ]
-license = { text = "MIT" }
-keywords = ["mcp", "garmin", "garmin-connect", "fastmcp", "fitness"]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "garmin",
+    "garmin-connect",
+    "garmin-personal-api",
+    "fastmcp",
+    "fitness",
+    "health",
+    "wearables",
+    "biometrics",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
@@ -34,12 +46,15 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/lokranjanp/garminmcp"
 Repository = "https://github.com/lokranjanp/garminmcp"
+Issues = "https://github.com/lokranjanp/garminmcp/issues"
+"Alfred (Inference Engine)" = "https://github.com/lokranjanp/alfred"
 
 [project.optional-dependencies]
 dev = ["pytest", "ruff"]
 
 [project.scripts]
 garmin-mcp = "garmin_mcp.server:run"
+garminmcp = "garmin_mcp.server:run"
 
 [tool.setuptools.packages.find]
 where = ["src"]

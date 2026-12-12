@@ -280,3 +280,50 @@ def test_summary_report_aggregates_and_caches_mocked_garmin_data():
     )
     assert cached_result == result
     assert client.connectapi.call_count == call_count_before
+
+
+def test_all_tools_expose_read_only_mcp_annotations():
+    async def list_tools():
+        async with Client(server.create_server(remote=True)) as client:
+            return await client.list_tools()
+
+    tools = asyncio.run(list_tools())
+    assert {tool.name for tool in tools} == EXPECTED_TOOLS
+    for tool in tools:
+        assert tool.title, f"{tool.name} is missing a human-readable title"
+        assert tool.annotations is not None, f"{tool.name} is missing MCP ToolAnnotations"
+        assert tool.annotations.readOnlyHint is True, tool.name
+        assert tool.annotations.destructiveHint is False, tool.name
+        assert tool.annotations.idempotentHint is True, tool.name
+        expected_open_world = tool.name != "garmin_current_datetime"
+        assert tool.annotations.openWorldHint is expected_open_world, tool.name
+
+
+def test_mcp_registry_manifests_are_aligned():
+    repo_root = Path(__file__).resolve().parent.parent
+    server_manifest = json.loads((repo_root / "server.json").read_text(encoding="utf-8"))
+    glama_manifest = json.loads((repo_root / "glama.json").read_text(encoding="utf-8"))
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    dockerfile_text = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+
+    server_name = server_manifest["name"]
+    version = server_manifest["version"]
+    assert server_name == "io.github.lokranjanp/garminmcp"
+    assert 1 <= len(server_manifest["description"]) <= 100
+    assert f'version = "{version}"' in pyproject_text
+    assert 'name = "garminmcp"' in pyproject_text
+    assert 'license = "Apache-2.0"' in pyproject_text
+
+    pypi_pkg = next(p for p in server_manifest["packages"] if p["registryType"] == "pypi")
+    assert pypi_pkg["identifier"] == "garminmcp"
+    assert pypi_pkg["version"] == version
+
+    oci_pkg = next(p for p in server_manifest["packages"] if p["registryType"] == "oci")
+    assert oci_pkg["identifier"] == f"ghcr.io/lokranjanp/garminmcp:{version}"
+    assert "version" not in oci_pkg
+
+    assert f"mcp-name: {server_name}" in readme_text
+    assert f'io.modelcontextprotocol.server.name="{server_name}"' in dockerfile_text
+    assert "lokranjanp" in glama_manifest["maintainers"]
+

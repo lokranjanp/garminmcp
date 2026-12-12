@@ -1,0 +1,216 @@
+name: Release & Publish to MCP Registry
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate, build, and verify manifests without publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MCP_PUBLISHER_VERSION: v1.8.26
+
+jobs:
+  validate:
+    name: Verify Version Alignment, Tests & Manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+
+      - name: Verify package, manifest, and tag consistency
+        id: meta
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          uv run python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_name = pyproject["project"]["name"]
+          pkg_version = pyproject["project"]["version"]
+
+          server = json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))
+          assert server["name"] == "io.github.lokranjanp/garminmcp", server["name"]
+          assert server["version"] == pkg_version, f"{server['version']} != {pkg_version}"
+
+          pypi_pkg = next(p for p in server["packages"] if p["registryType"] == "pypi")
+          assert pypi_pkg["identifier"] == pkg_name
+          assert pypi_pkg["version"] == pkg_version
+
+          oci_pkg = next(p for p in server["packages"] if p["registryType"] == "oci")
+          assert oci_pkg["identifier"] == f"ghcr.io/lokranjanp/garminmcp:{pkg_version}"
+
+          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          assert f"mcp-name: {server['name']}" in readme, "Missing PyPI mcp-name marker in README.md"
+
+          dockerfile = pathlib.Path("Dockerfile").read_text(encoding="utf-8")
+          assert f'io.modelcontextprotocol.server.name="{server["name"]}"' in dockerfile, (
+              "Missing OCI MCP Registry label in Dockerfile"
+          )
+
+          event = os.environ["GITHUB_EVENT_NAME"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          if event == "push" and ref_name.startswith("v"):
+              tag_version = ref_name.removeprefix("v")
+              assert tag_version == pkg_version, f"Git tag {ref_name} != version {pkg_version}"
+              should_publish = "true"
+          else:
+              should_publish = "false" if os.environ.get("INPUT_DRY_RUN", "true") == "true" else "true"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={pkg_version}\n")
+              fh.write(f"should_publish={should_publish}\n")
+          print(f"Verified garminmcp {pkg_version} (should_publish={should_publish})")
+          PY
+
+      - name: Lint, test, and run MCP smoke checks
+        run: |
+          uv run ruff check .
+          uv run pytest -v
+          uv run python scripts/smoke_mcp.py
+
+      - name: Build Python distribution artifacts
+        run: uv build
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+
+  publish-pypi:
+    name: Publish garminmcp to PyPI (OIDC)
+    needs: validate
+    if: needs.validate.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/garminmcp
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-ghcr:
+    name: Build & Push GHCR Container Image
+    needs: validate
+    if: needs.validate.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch OCI image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/lokranjanp/garminmcp:${{ needs.validate.outputs.version }}
+            ghcr.io/lokranjanp/garminmcp:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish-mcp-registry:
+    name: Publish server.json to Official MCP Registry
+    needs: [validate, publish-pypi, publish-ghcr]
+    if: needs.validate.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+
+          tar xzf "$archive" mcp-publisher
+          chmod +x mcp-publisher
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate server.json
+
+      - name: Authenticate to Official MCP Registry via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server.json to Official MCP Registry
+        run: ./mcp-publisher publish

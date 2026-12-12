@@ -27,6 +27,7 @@ import anyio
 import httpx
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import TokenVerifier
+from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -40,6 +41,19 @@ from .security import (
 from .serializers import serialize_payload
 
 logger = logging.getLogger(__name__)
+
+_LOCAL_READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+_GARMIN_READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=True,
+)
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -414,7 +428,10 @@ def create_server(
     # 1. Date/time (no auth required)
     # ═══════════════════════════════════════════════════════════════════════
 
-    @server.tool()
+    @server.tool(
+        title="Current Date and Time",
+        annotations=_LOCAL_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_current_datetime() -> str:
         """
         Return current date and time variables (local and UTC). Use for building date ranges
@@ -450,12 +467,18 @@ def create_server(
             return _error_json("upstream_error", "Garmin returned no profile settings.")
         return serialize_payload(snake_keys(profile), redact_pii=_should_redact_pii())
 
-    @server.tool()
+    @server.tool(
+        title="User Profile",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_user_profile() -> str:
         """Get the current user's profile settings, including display name and time zone."""
         return await profile_settings()
 
-    @server.tool()
+    @server.tool(
+        title="User Settings",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_user_settings() -> str:
         """Get the current user's Garmin Connect settings (units, preferences, etc.)."""
         return await profile_settings()
@@ -464,7 +487,10 @@ def create_server(
     # 3. garmin_metric – consolidated daily/weekly stats
     # ═══════════════════════════════════════════════════════════════════════
 
-    @server.tool()
+    @server.tool(
+        title="Daily & Weekly Metric Series",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_metric(
         metric: str,
         period: str = "daily",
@@ -508,7 +534,10 @@ def create_server(
     # 4. garmin_data – consolidated detailed health data
     # ═══════════════════════════════════════════════════════════════════════
 
-    @server.tool()
+    @server.tool(
+        title="Detailed Health Data",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_data(
         data_type: str,
         day: str | None = None,
@@ -556,7 +585,10 @@ def create_server(
     # 5. Activities
     # ═══════════════════════════════════════════════════════════════════════
 
-    @server.tool()
+    @server.tool(
+        title="List Activities",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_activities(start: int = 0, limit: int = 20) -> str:
         """
         List activities from Garmin Connect.
@@ -595,7 +627,10 @@ def create_server(
             activities = [result]
         return serialize_payload(activities, redact_pii=_should_redact_pii())
 
-    @server.tool()
+    @server.tool(
+        title="Activity Details",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_activity_details(activity_id: int) -> str:
         """
         Get full details for one activity by numeric ID (running, cycling, strength, etc.).
@@ -622,7 +657,10 @@ def create_server(
             return json.dumps({"message": "No activity found for this ID"})
         return serialize_payload(result, redact_pii=_should_redact_pii())
 
-    @server.tool()
+    @server.tool(
+        title="Activity Types",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_activity_types() -> str:
         """List all Garmin activity types (running, cycling, strength_training, etc.)."""
         def _fetch(client: Any) -> Any:
@@ -643,7 +681,10 @@ def create_server(
     # 6. Biomarkers & daily summary
     # ═══════════════════════════════════════════════════════════════════════
 
-    @server.tool()
+    @server.tool(
+        title="Daily Wellness Summary",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_daily_summary(day: str) -> str:
         """
         Get one-day wellness summary (biomarkers): RHR, min/max HR, stress, steps, distance,
@@ -669,7 +710,10 @@ def create_server(
             return json.dumps({"message": "No summary for this day"})
         return serialize_payload(result, redact_pii=_should_redact_pii())
 
-    @server.tool()
+    @server.tool(
+        title="Resting Heart Rate",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_resting_heart_rate(end_date: str | None = None, days: int = 7) -> str:
         """
         Get resting heart rate (RHR) for one or more days.
@@ -709,7 +753,10 @@ def create_server(
     # 7. Aggregate summary report
     # ═══════════════════════════════════════════════════════════════════════
 
-    @server.tool()
+    @server.tool(
+        title="Aggregated Summary Report",
+        annotations=_GARMIN_READ_ONLY_ANNOTATIONS,
+    )
     async def garmin_summary_report(
         period: str = "weekly",
         end_date: str | None = None,

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.lokranjanp/garminmcp",
+  "title": "Garmin Connect MCP",
+  "description": "Read-only MCP server for Garmin Connect health, sleep, HRV, and activities via the Personal API.",
+  "version": "0.2.0",
+  "websiteUrl": "https://github.com/lokranjanp/garminmcp",
+  "repository": {
+    "url": "https://github.com/lokranjanp/garminmcp",
+    "source": "github",
+    "id": "1152007315"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "garminmcp",
+      "version": "0.2.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "GARMIN_PERSONAL_API_KEY",
+          "description": "Garmin Connect Personal API key created in Garmin Connect Web settings. Optional if GARMIN_PERSONAL_API_KEY_FILE or ~/.config/garmin/connect-personal-api-key is used.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "GARMIN_PERSONAL_API_KEY_FILE",
+          "description": "Path to a chmod 0600 file containing your Garmin Connect Personal API key (defaults to ~/.config/garmin/connect-personal-api-key).",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "filepath",
+          "placeholder": "~/.config/garmin/connect-personal-api-key"
+        },
+        {
+          "name": "GARMIN_REDACT_PII",
+          "description": "Strip GPS coordinates, home location, email, device serials, and tokens from tool responses.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "boolean",
+          "default": "true"
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/lokranjanp/garminmcp:0.2.0",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "MCP_TRANSPORT",
+          "description": "Run the container over stdio when launched locally by an MCP client.",
+          "isRequired": true,
+          "isSecret": false,
+          "format": "string",
+          "value": "stdio"
+        },
+        {
+          "name": "GARMIN_PERSONAL_API_KEY",
+          "description": "Garmin Connect Personal API key created in Garmin Connect Web settings.",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "GARMIN_REDACT_PII",
+          "description": "Strip GPS coordinates, home location, email, device serials, and tokens from tool responses.",
+          "isRequired": false,
+          "isSecret": false,
+          "format": "boolean",
+          "default": "true"
+        }
+      ]
+    }
+  ]
+}
